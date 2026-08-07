@@ -1,0 +1,11 @@
+# index.html is a single ~3.4 MB inlined bundle. Textual diffs on it are
+# enormous and unreadable, so treat it as opaque for diff/merge purposes.
+# Remove the -diff flag if you ever do want to inspect changes line by line.
+index.html -diff -merge linguist-vendored
+
+# Keep line endings stable across Windows and the Raspberry Pi fleet.
+*.html text eol=lf
+*.js   text eol=lf
+*.yml  text eol=lf
+*.md   text eol=lf
+*.bat  text eol=crlf
