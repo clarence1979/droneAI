@@ -9156,6 +9156,8 @@ const Voice = {
   onDevice: false,
   // unknown | unsupported | unavailable | downloadable | downloading | available
   onDeviceState: 'unknown',
+  installing: false,
+  forcedCloud: false,   // set when on-device failed at runtime and we fell back
   // file:// pages have an opaque origin, so Chrome will not grant mic permission
   isFileOrigin: (location.protocol === 'file:'),
 };
@@ -9164,33 +9166,80 @@ function voiceEmit() { try { emit('voice'); } catch (e) {} }
 
 /* Chrome 139+ exposes on-device speech recognition (SODA). When it is available
    the audio never leaves the machine and recognition keeps working with no
-   internet at all - which is what we want on an isolated classroom network.
-   Falls back silently to the default cloud path when unsupported. */
+   internet at all - which is what we want on an isolated classroom network. */
+
+function odOpts(withQuality) {
+  return withQuality
+    ? { langs: ['en-US'], processLocally: true, quality: 'dictation' }
+    : { langs: ['en-US'], processLocally: true };
+}
+
+/* Read-only. Safe to call any time, including at page load. */
 async function probeOnDeviceSpeech() {
   const SRClass = window.SpeechRecognition;
   if (!SRClass || typeof SRClass.available !== 'function') {
     Voice.onDeviceState = 'unsupported';
     voiceEmit();
-    return;
+    return 'unsupported';
   }
-  const opts = { langs: ['en-US'], processLocally: true };
+  let st = 'unavailable';
   try {
-    let st = await SRClass.available(opts);
-    Voice.onDeviceState = st;
-    voiceEmit();
-    if (st === 'downloadable' || st === 'downloading') {
-      // one-off language-pack download; needs internet the first time only
-      try { if (await SRClass.install(opts)) st = 'available'; } catch (e) {}
-      Voice.onDeviceState = st;
-    }
-    if (st === 'available') {
-      Voice.onDevice = true;
-      if (Voice.recognition) { try { Voice.recognition.processLocally = true; } catch (e) {} }
-    }
+    st = await SRClass.available(odOpts(false));
   } catch (e) {
-    Voice.onDeviceState = 'unavailable';
+    try { st = await SRClass.available(odOpts(true)); } catch (e2) { st = 'unavailable'; }
+  }
+  Voice.onDeviceState = st;
+  Voice.onDevice = (st === 'available');
+  if (Voice.onDevice && Voice.recognition && !Voice.forcedCloud) {
+    try { Voice.recognition.processLocally = true; } catch (e) {}
   }
   voiceEmit();
+  return st;
+}
+
+/* MUST be called synchronously from inside a click handler.
+   Chrome gates the language-pack download behind user activation, so calling
+   this on page load silently does nothing and leaves the state stuck on
+   'downloadable'. That is exactly the bug this replaces. */
+async function installOnDeviceSpeech() {
+  const SRClass = window.SpeechRecognition;
+  if (!SRClass || typeof SRClass.install !== 'function') return false;
+  if (Voice.installing) return false;
+
+  Voice.installing = true;
+  Voice.onDeviceState = 'downloading';
+  Voice.error = '';
+  voiceEmit();
+
+  let accepted = false;
+  try {
+    accepted = await SRClass.install(odOpts(false));
+  } catch (e) {
+    try { accepted = await SRClass.install(odOpts(true)); } catch (e2) { accepted = false; }
+  }
+
+  /* install() can resolve before the component has actually landed, so poll
+     rather than trusting the return value. Capped so a machine that will never
+     succeed does not spin forever. */
+  const deadline = Date.now() + 180000;
+  let st = await probeOnDeviceSpeech();
+  while (st !== 'available' && st !== 'unavailable' && Date.now() < deadline) {
+    await sleep(2000);
+    st = await probeOnDeviceSpeech();
+  }
+
+  Voice.installing = false;
+  if (st === 'available') {
+    Voice.onDevice = true;
+    Voice.forcedCloud = false;
+    Voice.error = '';
+  } else if (accepted) {
+    Voice.error = 'The language pack did not finish downloading. This one-time download needs internet and is often blocked by a school proxy. Manual route: Chrome Settings > Accessibility > Live Caption (turn on, add English) installs the same pack. Verify at chrome://components under "SODA en-US Models".';
+  } else {
+    Voice.error = 'Chrome refused the language-pack download. Manual route: Chrome Settings > Accessibility > Live Caption (turn on, add English), then reload this page. Verify at chrome://components under "SODA en-US Models".';
+  }
+  voiceEmit();
+  return st === 'available';
 }
 
 if (Voice.supported) {
@@ -9277,7 +9326,13 @@ function startListening() {
       case 'service-not-allowed': msg = Voice.isFileOrigin
         ? 'Speech service blocked. This usually means the page was opened from file:// - serve it over http://localhost instead.'
         : 'Speech service not available. Please try again later.'; break;
-      case 'language-not-supported': msg = 'On-device recognition does not have this language installed. Falling back to cloud recognition requires internet.'; break;
+      case 'language-not-supported':
+        // Pack reported present but the engine cannot use it. Drop to cloud.
+        Voice.forcedCloud = true;
+        Voice.onDevice = false;
+        try { rec.processLocally = false; } catch (e) {}
+        msg = 'On-device engine could not load the language pack, so cloud recognition is now being used. That needs internet. Press Start Listening again.';
+        break;
       default: msg = `Speech recognition error: ${event.error}. Please try again.`;
     }
     Voice.error = msg;
@@ -9341,10 +9396,18 @@ function renderVoicePanel() {
           <span style="width:7px;height:7px;border-radius:50%;background:${c};flex:none"></span><span>${t}</span></div>`;
         if (Voice.isFileOrigin) return dot('#ff9d3c', 'Opened via file:// - microphone is blocked. Use the hosted https:// copy or http://localhost.');
         if (Voice.onDevice) return dot(NEON, 'On-device recognition active - works offline, audio stays local.');
-        if (Voice.onDeviceState === 'downloading') return dot('#ff9d3c', 'Downloading on-device language pack...');
-        if (Voice.onDeviceState === 'downloadable') return dot('#ff9d3c', 'On-device pack available but not installed - using cloud recognition.');
+        if (Voice.installing || Voice.onDeviceState === 'downloading') return dot('#ff9d3c', 'Downloading on-device language pack... this can take a few minutes.');
+        if (Voice.onDeviceState === 'downloadable') return dot('#ff9d3c', 'Offline voice can be enabled on this device - see the button below.');
+        if (Voice.forcedCloud) return dot('rgba(255,255,255,.45)', 'Fell back to cloud recognition - needs internet.');
         return dot('rgba(255,255,255,.45)', 'Cloud recognition - audio is sent to Google and needs internet.');
       })()}
+      ${(Voice.onDeviceState === 'downloadable' || Voice.installing) ? `
+        <button class="voice-btn" id="voiceInstallOd" ${Voice.installing ? 'disabled' : ''} style="margin-top:8px;background:transparent;border:1px solid #ff9d3c;color:#ff9d3c;${Voice.installing ? 'opacity:.6;cursor:default' : ''}">
+          <span>${Voice.installing ? 'Downloading language pack...' : 'Enable offline voice (one-time download)'}</span>
+        </button>
+        <div style="font-size:.68rem;margin-top:5px;color:rgba(255,255,255,.45);line-height:1.4">
+          Chrome only permits this download from a button press, which is why it cannot happen automatically. Needs internet once; after that voice works with the network disconnected.
+        </div>` : ''}
       ${Voice.error ? `<div class="err-box">
         <p class="h">${Voice.error.includes('API key') ? 'Setup Required:' : 'Speech Recognition Error:'}</p>
         <p>${esc(Voice.error)}</p>
@@ -9383,7 +9446,17 @@ function renderVoicePanel() {
   </div>`;
   el('voiceHead').addEventListener('click', () => { Voice.collapsed = !Voice.collapsed; saveLayout(); renderVoicePanel(); });
   const t = el('voiceToggle');
-  if (t) t.addEventListener('click', () => { state.isListening ? stopListening() : startListening(); });
+  if (t) t.addEventListener('click', async () => {
+    if (state.isListening) { stopListening(); return; }
+    // This click carries user activation, so it is the one safe moment to
+    // trigger the pack download if it has not happened yet.
+    if (Voice.onDeviceState === 'downloadable' && !Voice.installing && !Voice.forcedCloud) {
+      await installOnDeviceSpeech();
+    }
+    startListening();
+  });
+  const oi = el('voiceInstallOd');
+  if (oi) oi.addEventListener('click', () => { installOnDeviceSpeech(); });
 }
 
 /* ---------- Text Commands ---------- */

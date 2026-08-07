@@ -10,7 +10,7 @@
    serving it and your changes will look like they never shipped.
 ------------------------------------------------------------------ */
 
-const VERSION = 'v1';
+const VERSION = 'v2';
 const CACHE   = `tello-sim-${VERSION}`;
 const SHELL   = './index.html';
 
