@@ -9157,9 +9157,26 @@ const Voice = {
   // unknown | unsupported | unavailable | downloadable | downloading | available
   onDeviceState: 'unknown',
   installing: false,
+  installPromise: null,
+  installStarted: 0,
+  installCancelled: false,
   forcedCloud: false,   // set when on-device failed at runtime and we fell back
   // file:// pages have an opaque origin, so Chrome will not grant mic permission
   isFileOrigin: (location.protocol === 'file:'),
+  /* Sandboxed previews and LMS embeds put this page in a cross-origin iframe.
+     Permissions-Policy then blocks the microphone and the
+     on-device-speech-recognition directive, so both speech paths fail with
+     errors that look like network problems but are not. Detect it and say so. */
+  isEmbedded: (function () {
+    try { return window.self !== window.top; } catch (e) { return true; }
+  })(),
+  micPolicyBlocked: (function () {
+    try {
+      const fp = document.featurePolicy || document.permissionsPolicy;
+      if (fp && typeof fp.allowsFeature === 'function') return !fp.allowsFeature('microphone');
+    } catch (e) {}
+    return false;
+  })(),
 };
 
 function voiceEmit() { try { emit('voice'); } catch (e) {} }
@@ -9177,6 +9194,14 @@ function odOpts(withQuality) {
 /* Read-only. Safe to call any time, including at page load. */
 async function probeOnDeviceSpeech() {
   const SRClass = window.SpeechRecognition;
+  if (Voice.isEmbedded || Voice.micPolicyBlocked) {
+    // install() is gated by the on-device-speech-recognition Permissions-Policy
+    // directive, which embeds do not get. Do not pretend this is installable.
+    Voice.onDeviceState = 'unavailable';
+    Voice.onDevice = false;
+    voiceEmit();
+    return 'unavailable';
+  }
   if (!SRClass || typeof SRClass.available !== 'function') {
     Voice.onDeviceState = 'unsupported';
     voiceEmit();
@@ -9207,6 +9232,8 @@ async function installOnDeviceSpeech() {
   if (Voice.installing) return false;
 
   Voice.installing = true;
+  Voice.installCancelled = false;
+  Voice.installStarted = Date.now();
   Voice.onDeviceState = 'downloading';
   Voice.error = '';
   voiceEmit();
@@ -9219,13 +9246,16 @@ async function installOnDeviceSpeech() {
   }
 
   /* install() can resolve before the component has actually landed, so poll
-     rather than trusting the return value. Capped so a machine that will never
-     succeed does not spin forever. */
-  const deadline = Date.now() + 180000;
+     rather than trusting the return value. Chrome can also sit on 'downloading'
+     forever when the component updater is unreachable, so this is capped and
+     the elapsed time is shown to the user. */
+  const deadline = Date.now() + 600000;
   let st = await probeOnDeviceSpeech();
-  while (st !== 'available' && st !== 'unavailable' && Date.now() < deadline) {
+  while (st !== 'available' && st !== 'unavailable'
+         && !Voice.installCancelled && Date.now() < deadline) {
     await sleep(2000);
     st = await probeOnDeviceSpeech();
+    voiceEmit();   // refreshes the elapsed counter
   }
 
   Voice.installing = false;
@@ -9233,13 +9263,30 @@ async function installOnDeviceSpeech() {
     Voice.onDevice = true;
     Voice.forcedCloud = false;
     Voice.error = '';
-  } else if (accepted) {
-    Voice.error = 'The language pack did not finish downloading. This one-time download needs internet and is often blocked by a school proxy. Manual route: Chrome Settings > Accessibility > Live Caption (turn on, add English) installs the same pack. Verify at chrome://components under "SODA en-US Models".';
+  } else if (Voice.installCancelled) {
+    Voice.forcedCloud = true;
+    Voice.onDevice = false;
+    if (Voice.recognition) { try { Voice.recognition.processLocally = false; } catch (e) {} }
+    Voice.error = '';
   } else {
-    Voice.error = 'Chrome refused the language-pack download. Manual route: Chrome Settings > Accessibility > Live Caption (turn on, add English), then reload this page. Verify at chrome://components under "SODA en-US Models".';
+    const mins = Math.round((Date.now() - Voice.installStarted) / 60000);
+    Voice.error = 'The language pack never finished downloading (' + mins + ' min, still reported as "' + st + '"). ' +
+      (accepted ? 'Chrome accepted the request but the component never arrived, which usually means the Chrome component updater is blocked on this network. '
+                : 'Chrome refused the request outright. ') +
+      'Manual route: Chrome Settings > Accessibility > Live Caption (turn on, add English), then reload. Check chrome://components for "SODA en-US Models" - a version of 0.0.0.0 means it never installed.';
   }
   voiceEmit();
   return st === 'available';
+}
+
+/* Single-flight wrapper so two buttons cannot start two downloads, and so a
+   caller can await an install that is already running. */
+function ensureOnDeviceInstall() {
+  if (Voice.installPromise) return Voice.installPromise;
+  Voice.installPromise = installOnDeviceSpeech()
+    .catch(() => false)
+    .finally(() => { Voice.installPromise = null; });
+  return Voice.installPromise;
 }
 
 if (Voice.supported) {
@@ -9272,6 +9319,20 @@ function startListening() {
     // Fail fast with the real reason instead of letting Chrome report a bogus
     // "network" error several seconds later.
     Voice.error = 'This page is open as a file:// URL. Chrome will not give microphone or speech access to file:// pages because they have no origin to attach the permission to. Open the hosted https:// copy instead, or serve this folder over http://localhost.';
+    state.isListening = false;
+    emit('voice');
+    return;
+  }
+  if (Voice.isEmbedded || Voice.micPolicyBlocked) {
+    Voice.error = 'This page is running inside an embedded frame (a preview sandbox or an LMS embed). Permissions-Policy blocks both the microphone and the on-device speech engine there, so voice cannot work no matter what the network is doing. Open the page directly in its own tab - from http://localhost:8000 or your hosted https:// link.';
+    state.isListening = false;
+    emit('voice');
+    return;
+  }
+  if (Voice.installing) {
+    // Falling through to cloud here is what produced the misleading network
+    // error: the on-device pack was still downloading and we started anyway.
+    Voice.error = 'The offline language pack is still downloading. Wait for it to finish, or press "Use cloud instead" if this machine has working internet.';
     state.isListening = false;
     emit('voice');
     return;
@@ -9395,19 +9456,31 @@ function renderVoicePanel() {
         const dot = (c, t) => `<div style="display:flex;align-items:center;gap:6px;font-size:.72rem;margin-top:8px;color:${c}">
           <span style="width:7px;height:7px;border-radius:50%;background:${c};flex:none"></span><span>${t}</span></div>`;
         if (Voice.isFileOrigin) return dot('#ff9d3c', 'Opened via file:// - microphone is blocked. Use the hosted https:// copy or http://localhost.');
+        if (Voice.isEmbedded || Voice.micPolicyBlocked) return dot('#ff9d3c', 'Running inside an embedded frame - microphone and on-device speech are blocked here. Open in its own tab.');
         if (Voice.onDevice) return dot(NEON, 'On-device recognition active - works offline, audio stays local.');
-        if (Voice.installing || Voice.onDeviceState === 'downloading') return dot('#ff9d3c', 'Downloading on-device language pack... this can take a few minutes.');
+        if (Voice.installing || Voice.onDeviceState === 'downloading') {
+          const secs = Voice.installStarted ? Math.floor((Date.now() - Voice.installStarted) / 1000) : 0;
+          const t = secs >= 60 ? Math.floor(secs / 60) + 'm ' + (secs % 60) + 's' : secs + 's';
+          return dot('#ff9d3c', 'Downloading on-device language pack... ' + t +
+            (secs > 120 ? ' - taking unusually long, the component updater may be blocked.' : ''));
+        }
         if (Voice.onDeviceState === 'downloadable') return dot('#ff9d3c', 'Offline voice can be enabled on this device - see the button below.');
         if (Voice.forcedCloud) return dot('rgba(255,255,255,.45)', 'Fell back to cloud recognition - needs internet.');
         return dot('rgba(255,255,255,.45)', 'Cloud recognition - audio is sent to Google and needs internet.');
       })()}
-      ${(Voice.onDeviceState === 'downloadable' || Voice.installing) ? `
-        <button class="voice-btn" id="voiceInstallOd" ${Voice.installing ? 'disabled' : ''} style="margin-top:8px;background:transparent;border:1px solid #ff9d3c;color:#ff9d3c;${Voice.installing ? 'opacity:.6;cursor:default' : ''}">
-          <span>${Voice.installing ? 'Downloading language pack...' : 'Enable offline voice (one-time download)'}</span>
+      ${Voice.installing ? `
+        <button class="voice-btn" id="voiceCancelOd" style="margin-top:8px;background:transparent;border:1px solid rgba(255,255,255,.35);color:rgba(255,255,255,.75)">
+          <span>Stop waiting and use cloud instead</span>
+        </button>
+        <div style="font-size:.68rem;margin-top:5px;color:rgba(255,255,255,.45);line-height:1.4">
+          The download runs inside Chrome, not this page, so it continues in the background even if you stop waiting. Cloud recognition needs internet.
+        </div>` : (Voice.onDeviceState === 'downloadable' ? `
+        <button class="voice-btn" id="voiceInstallOd" style="margin-top:8px;background:transparent;border:1px solid #ff9d3c;color:#ff9d3c">
+          <span>Enable offline voice (one-time download)</span>
         </button>
         <div style="font-size:.68rem;margin-top:5px;color:rgba(255,255,255,.45);line-height:1.4">
           Chrome only permits this download from a button press, which is why it cannot happen automatically. Needs internet once; after that voice works with the network disconnected.
-        </div>` : ''}
+        </div>` : '')}
       ${Voice.error ? `<div class="err-box">
         <p class="h">${Voice.error.includes('API key') ? 'Setup Required:' : 'Speech Recognition Error:'}</p>
         <p>${esc(Voice.error)}</p>
@@ -9450,13 +9523,18 @@ function renderVoicePanel() {
     if (state.isListening) { stopListening(); return; }
     // This click carries user activation, so it is the one safe moment to
     // trigger the pack download if it has not happened yet.
-    if (Voice.onDeviceState === 'downloadable' && !Voice.installing && !Voice.forcedCloud) {
-      await installOnDeviceSpeech();
+    if (Voice.installing || Voice.installPromise) {
+      await ensureOnDeviceInstall();          // wait for the in-flight download
+    } else if (Voice.onDeviceState === 'downloadable' && !Voice.forcedCloud) {
+      await ensureOnDeviceInstall();
     }
+    if (Voice.installCancelled && !Voice.onDevice) Voice.forcedCloud = true;
     startListening();
   });
   const oi = el('voiceInstallOd');
-  if (oi) oi.addEventListener('click', () => { installOnDeviceSpeech(); });
+  if (oi) oi.addEventListener('click', () => { ensureOnDeviceInstall(); });
+  const oc = el('voiceCancelOd');
+  if (oc) oc.addEventListener('click', () => { Voice.installCancelled = true; voiceEmit(); });
 }
 
 /* ---------- Text Commands ---------- */
@@ -10147,6 +10225,15 @@ document.addEventListener('DOMContentLoaded', boot);
 (function () {
   if (location.protocol === 'file:') return;
   if (!('serviceWorker' in navigator)) return;
+  /* In a preview sandbox or LMS embed the page is served from someone else's
+     origin, where sw.js does not exist. Registering there only produces a
+     confusing 404. Skip it. */
+  var embedded = false;
+  try { embedded = (window.self !== window.top); } catch (e) { embedded = true; }
+  if (embedded) {
+    console.info('[sw] embedded frame detected - skipping service worker registration.');
+    return;
+  }
 
   var TOAST_ID = 'swToast';
 
