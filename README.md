@@ -1,3 +1,11 @@
+# Tello Drone Simulator
+
+Free to use, with no login: **[drone.teachingtools.dev](https://drone.teachingtools.dev/)**
+
+> The live app now runs from [`ACCE-Free/drone-simulator`](https://github.com/clarence1979/ACCE-Free/tree/main/drone-simulator). Make changes there: changes in this repo do not go live.
+
+---
+
 # Tello AI Drone Simulator
 
 A DJI Tello flight simulator with voice control and natural-language command
